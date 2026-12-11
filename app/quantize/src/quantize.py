@@ -7,9 +7,11 @@ emits a quantization config, while the legacy path leaves weights in BF16 while 
 checkpoint as serialized FP8, which makes vLLM read BF16 bytes as FP8 and emit garbage. The legacy
 path is retained only so an older flow stays reproducible. Every setting comes from config.py, and
 this runs inside the quantizer image, which needs a GPU."""
+import copy
 import glob
 import json
 import os
+import shutil
 import sys
 
 import torch
@@ -27,7 +29,11 @@ QUANT_CONFIGS = {
     "fp8": "FP8_DEFAULT_CFG",
     "int8": "INT8_DEFAULT_CFG",
     "awq": "INT4_AWQ_CFG",
+    "nvfp4": "NVFP4_DEFAULT_CFG",
+    "w4a16_nvfp4": "NVFP4_AWQ_LITE_CFG",
 }
+
+NVFP4_FORMATS = {"nvfp4", "w4a16_nvfp4"}
 
 # Representative calibration prompts, a diverse sample being sufficient for per-tensor max calibration.
 CALIB_PROMPTS = [
@@ -84,13 +90,30 @@ def input_device(model):
 #                              QUANTIZATION                                    #
 # ---------------------------------------------------------------------------- #
 
-def quant_config():
-    """Build the modelopt config for the requested format, with exclusions applied."""
-    attr = QUANT_CONFIGS.get(config.QUANTIZATION_FORMAT.lower())
+def load_base_quant_config():
+    """Resolve either an explicit ModelOpt recipe or the format's built-in preset.
+
+    A deep copy is returned so exclusion patterns never mutate module-level ModelOpt
+    presets in place across calls.
+    """
+    if config.MODELOPT_RECIPE:
+        from modelopt.torch.quantization.plugins.huggingface import load_quant_cfg_from_recipe
+        print(f"Loading ModelOpt recipe: {config.MODELOPT_RECIPE}")
+        return copy.deepcopy(load_quant_cfg_from_recipe(config.MODELOPT_RECIPE))
+
+    fmt = config.QUANTIZATION_FORMAT.lower()
+    attr = QUANT_CONFIGS.get(fmt)
     if attr is None:
         raise ValueError(f"Unsupported quantization format: {config.QUANTIZATION_FORMAT}. "
                          f"Expected one of {sorted(QUANT_CONFIGS)}")
-    cfg = getattr(mtq, attr)
+    if not hasattr(mtq, attr):
+        raise RuntimeError(f"Installed nvidia-modelopt lacks {attr} for format {fmt!r}")
+    return copy.deepcopy(getattr(mtq, attr))
+
+
+def quant_config():
+    """Build the modelopt config for the requested format or recipe, with exclusions applied."""
+    cfg = load_base_quant_config()
     for pattern in config.QUANT_EXCLUDE_PATTERNS:
         apply_exclusion(cfg["quant_cfg"], pattern)
         print(f"Excluding from quantization (kept full precision): {pattern}")
@@ -155,14 +178,39 @@ def save_processor(output_path: str) -> None:
         print(f"No processor saved (text-only model or unavailable): {exc}")
 
 
-def export_real_fp8(model, tokenizer, output_path: str) -> None:
-    """Export a genuine FP8 checkpoint: real float8 weights plus static scales."""
+def preserve_chat_template(output_path: str) -> None:
+    """Copy a standalone chat_template.jinja from a local source checkpoint when absent after save.
+
+    Transformers 5.x checkpoints such as Qwen3.5 and Qwen3.6 ship their reasoning-toggle template
+    as chat_template.jinja beside tokenizer_config.json. Preserving it keeps chat-template kwargs
+    such as enable_thinking working identically on the quantized checkpoint.
+    """
+    dst = os.path.join(output_path, "chat_template.jinja")
+    src = os.path.join(config.MODEL_ID, "chat_template.jinja")
+    if not os.path.exists(dst) and os.path.isfile(src):
+        shutil.copy2(src, dst)
+        print("Preserved standalone chat_template.jinja from source checkpoint.")
+
+
+def vllm_quantization_flag() -> str:
+    """Return the vLLM --quantization value expected for the configured format."""
+    return "modelopt_fp4" if config.QUANTIZATION_FORMAT.lower() in NVFP4_FORMATS else "modelopt"
+
+
+def export_real_checkpoint(model, tokenizer, output_path: str) -> None:
+    """Export a genuine quantized checkpoint via ModelOpt's export_hf_checkpoint."""
     from modelopt.torch.export import export_hf_checkpoint
-    print(f"Exporting REAL FP8 checkpoint via export_hf_checkpoint -> {output_path}")
+    fmt = config.QUANTIZATION_FORMAT.upper()
+    print(f"Exporting REAL {fmt} checkpoint via export_hf_checkpoint -> {output_path}")
     export_hf_checkpoint(model, export_dir=output_path)
     tokenizer.save_pretrained(output_path)
+    preserve_chat_template(output_path)
     save_processor(output_path)
-    print("Real FP8 export complete. Serve with --quantization=modelopt.")
+    print(f"Real {fmt} export complete. Serve with --quantization={vllm_quantization_flag()}.")
+
+
+# Retained alias for callers importing export_real_fp8 directly.
+export_real_fp8 = export_real_checkpoint
 
 
 def export_legacy(model, tokenizer, output_path: str) -> None:
@@ -225,7 +273,8 @@ def rename_amax_keys(shard_path: str) -> None:
 
 def print_settings() -> None:
     """Announce the settings that decide which export path runs, before any work happens."""
-    print(f"Starting quantization for {config.MODEL_ID} to {config.QUANTIZATION_FORMAT}")
+    recipe_note = f" (recipe={config.MODELOPT_RECIPE})" if config.MODELOPT_RECIPE else ""
+    print(f"Starting quantization for {config.MODEL_ID} to {config.QUANTIZATION_FORMAT}{recipe_note}")
     print(f"  REAL_EXPORT={config.MODELOPT_REAL_EXPORT}  CALIBRATE={config.CALIBRATE}  "
           f"CALIB_SAMPLES={config.CALIB_SAMPLES}")
     if not config.HF_TOKEN:
@@ -235,7 +284,7 @@ def print_settings() -> None:
 def export_checkpoint(model, tokenizer, output_path: str) -> None:
     """Write the quantized model by whichever export path the configuration selects."""
     if config.MODELOPT_REAL_EXPORT:
-        export_real_fp8(model, tokenizer, output_path)
+        export_real_checkpoint(model, tokenizer, output_path)
         return
     export_legacy(model, tokenizer, output_path)
     print("Legacy save complete (see export_legacy for why this checkpoint is invalid).")

@@ -2,7 +2,9 @@
 # Installed on top of the nvcr.io/nvidia/pytorch:25.08-py3 base image.
 #
 # nvidia-modelopt[torch] (not [all]) avoids pulling in the 'datasets' package,
-# which conflicts with the dill version pinned in the base image.
-nvidia-modelopt[torch]>=0.47.0,<0.48
-transformers>=5.12.0,<5.15
+# which conflicts with the dill version pinned in the base image. 0.49 adds
+# Qwen3.5/3.6 MoE and mixed-precision W4A16_NVFP4 HuggingFace recipes while
+# keeping the 0.47 FP8 export surface unchanged.
+nvidia-modelopt[torch]>=0.47.0,<0.50
+transformers>=5.12.0,<5.21
 accelerate>=1.15.0,<1.16

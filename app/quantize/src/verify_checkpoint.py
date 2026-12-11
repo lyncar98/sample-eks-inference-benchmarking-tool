@@ -24,13 +24,24 @@ import struct
 import sys
 
 # safetensors dtype tags that mean the tensor really was cast, per quantization format.
+# ModelOpt packs NVFP4 weights (two E2M1 values per byte) into U8 tensors accompanied by
+# F8_E4M3 block scales (weight_scale) and F32 global scales (weight_scale_2).
 QUANTIZED_DTYPES = {
     "fp8": {"F8_E4M3", "F8_E5M2"},
     "int8": {"I8"},
+    "nvfp4": {"U8"},
+    "w4a16_nvfp4": {"U8"},
 }
 
 # Formats whose weight dtype cannot be asserted this simply; packed 4-bit lands in an integer tensor.
-DTYPE_CHECK_SKIPPED = {"awq", "int4", "nvfp4", "mxfp4"}
+DTYPE_CHECK_SKIPPED = {"awq", "int4", "mxfp4"}
+
+# Weight-only formats keep activations in 16-bit unless paired with FP8 attention, so calibration
+# populates weight_scale (and weight_scale_2 or pre_quant_scale) rather than input_scale on every layer.
+WEIGHT_ONLY_FORMATS = {"awq", "int4", "w4a16_nvfp4"}
+
+# Formats that require both per-block weight_scale and per-tensor weight_scale_2 tensors.
+NVFP4_SCALE_FORMATS = {"nvfp4", "w4a16_nvfp4"}
 
 HIGH_PRECISION_DTYPES = {"BF16", "F16", "F32", "F64"}
 
@@ -166,14 +177,49 @@ def check_weight_dtypes(weights: dict, fmt: str, claims: bool) -> Findings:
     return ([], seen + [f"{quantized} of {len(weights)} weights are genuinely {fmt}"])
 
 
-def check_calibration(tensors: dict) -> Findings:
-    """Static-activation quantization needs the input_scale tensors calibration populates."""
-    scales = [name for name in tensors if name.endswith("input_scale")]
-    if not scales:
+def check_nvfp4_scales(tensors: dict, fmt: str) -> Findings:
+    """NVFP4 checkpoints require both per-block weight_scale and per-tensor weight_scale_2."""
+    if fmt not in NVFP4_SCALE_FORMATS:
+        return ([], [])
+    block_scales = [name for name in tensors if name.endswith(".weight_scale")]
+    global_scales = [name for name in tensors if name.endswith(".weight_scale_2")]
+    problems: list[str] = []
+    if not block_scales:
+        problems.append(f"no weight_scale tensors present; {fmt} requires E4M3 per-block scales.")
+    if not global_scales:
+        problems.append(f"no weight_scale_2 tensors present; {fmt} requires F32 per-tensor "
+                        f"global scales for vLLM's modelopt_fp4 loader.")
+    if problems:
+        return (problems, [])
+    return ([], [f"{len(block_scales)} weight_scale and {len(global_scales)} weight_scale_2 "
+                 f"tensors present for {fmt}"])
+
+
+def check_calibration(tensors: dict, fmt: str = "fp8") -> Findings:
+    """Confirm calibration populated the scale tensors the target format depends on.
+
+    Static-activation formats (fp8, int8, nvfp4) require input_scale tensors. Weight-only
+    formats (w4a16_nvfp4, awq, int4) leave activations in 16-bit unless mixed with FP8
+    attention, so calibration populates weight_scale (plus weight_scale_2 or pre_quant_scale)
+    and only emits input_scale on any FP8 sublayers.
+    """
+    input_scales = [name for name in tensors if name.endswith("input_scale")]
+    if fmt in WEIGHT_ONLY_FORMATS:
+        weight_scales = [name for name in tensors
+                         if name.endswith(("weight_scale", "weight_scale_2", "pre_quant_scale"))]
+        if not weight_scales and not input_scales:
+            return ([f"no weight_scale or input_scale tensors found for weight-only format "
+                     f"{fmt!r}; calibration or export did not populate quantization scales."], [])
+        detail = f"{len(weight_scales)} weight-scale tensor(s)"
+        if input_scales:
+            detail += f" and {len(input_scales)} input_scale tensor(s) (mixed-precision sublayers)"
+        return ([], [f"{detail} present for {fmt}, so calibration ran"])
+
+    if not input_scales:
         return (["no input_scale tensors, so static activation scales were never populated. "
                  "Calibration did not run, and static-activation quantization without it is "
                  "invalid."], [])
-    return ([], [f"{len(scales)} input_scale tensors present, so calibration ran"])
+    return ([], [f"{len(input_scales)} input_scale tensors present, so calibration ran"])
 
 
 def check_one_exclusion(weights: dict, pattern: str) -> Findings:
@@ -211,16 +257,18 @@ def verify(checkpoint_dir: str, fmt: str, exclude_patterns: list[str],
     model_config = load_json(checkpoint_dir, "config.json")
     quant_config = load_json(checkpoint_dir, "hf_quant_config.json")
     claims = declares_quantization(model_config, quant_config)
+    fmt_lower = fmt.lower()
 
     results = [
         ([], [f"{len(tensors)} tensors across the checkpoint, {len(weights)} of them weights"]),
         ([], ["config.json carries a quantization_config block"] if claims else []),
         check_quant_config(quant_config),
-        check_weight_dtypes(weights, fmt.lower(), claims),
+        check_weight_dtypes(weights, fmt_lower, claims),
+        check_nvfp4_scales(tensors, fmt_lower),
         check_exclusions(weights, exclude_patterns),
     ]
     if expect_calibrated:
-        results.append(check_calibration(tensors))
+        results.append(check_calibration(tensors, fmt_lower))
 
     problems = [p for found, _ in results for p in found]
     notes = [n for _, seen in results for n in seen]
